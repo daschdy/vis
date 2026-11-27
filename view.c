@@ -174,6 +174,8 @@ vis_view_clear(View *view)
 	view->wrapcol         = 0;
 	view->prevch_breakat  = false;
 	view->lines[0].line_number = view_large_file(view) ? 1 : text_lineno_by_pos(view->text, view->start);
+	view->vcol            = 0;
+	view->line_truncated  = false;
 }
 
 static int view_max_text_width(const View *view) {
@@ -192,6 +194,93 @@ view_blank_cell(View *view)
 	result.data_length = 1;
 	result.width       = 1;
 	result.style       = win->vis->ui.styles[UI_STYLE_DEFAULT];
+	return result;
+}
+
+/* number of columns a character occupies when drawn at virtual column vcol,
+ * has to match the expansion done by view_addch() */
+static int view_char_width(const View *view, const VisCell *cell, int vcol)
+{
+	u8 ch = cell->data[0];
+	if (ch == '\t')
+		return view->tabwidth - (vcol % view->tabwidth);
+	if (ch == '\n')
+		return 1;
+	if (ch < 128 && !isprint(ch))
+		return 2;
+	return cell->width;
+}
+
+/* nowrap: walk the line starting at line_start until stop_pos is reached, the
+ * character covering virtual column stop_vcol is found or the line ends.
+ * returns the position of that character, its virtual column and width */
+static size_t view_line_walk(View *view, size_t line_start, size_t stop_pos,
+                             int stop_vcol, int *ret_vcol, int *ret_width)
+{
+	char buffer[512];
+	size_t pos = line_start;
+	int vcol = 0, width = 1;
+
+	for (bool done = false; !done;) {
+		size_t len = text_bytes_get(view->text, pos, sizeof(buffer), buffer);
+		if (len == 0)
+			break; /* end of file */
+		str8 string = {.data = (u8 *)buffer, .length = len};
+		bool progress = false;
+		while (string.length > 0) {
+			VisCell cell;
+			if (string.data[0] < 0x80) {
+				/* fast path for ascii, avoids mbrtowc() on long lines */
+				cell = (VisCell){.data = {string.data[0]}, .data_length = 1,
+				                 .file_byte_count = 1, .width = 1};
+				string.data++;
+				string.length--;
+			} else {
+				cell = vis_cell_from_string(&string);
+				if VisCellInvalid(cell)
+					break; /* incomplete character, read the next chunk */
+			}
+			int w = view_char_width(view, &cell, vcol);
+			if (pos >= stop_pos || cell.data[0] == '\n' || vcol + w > stop_vcol) {
+				width = w;
+				done  = true;
+				break;
+			}
+			vcol    += w;
+			pos     += cell.file_byte_count;
+			progress = true;
+		}
+		if (!progress)
+			break;
+	}
+
+	if (ret_vcol)  *ret_vcol  = vcol;
+	if (ret_width) *ret_width = width;
+	return pos;
+}
+
+/* nowrap: adjust leftcol such that the primary cursor is visible,
+ * returns whether leftcol changed and the view has to be redrawn */
+static bool view_leftcol_update(View *view)
+{
+	if (view->wrap || !view->selection)
+		return false;
+	size_t pos = view_cursors_pos(view->selection);
+	if (pos == EPOS || pos < view->start || pos > view->end)
+		return false;
+
+	int vcol, width;
+	view_line_walk(view, text_line_begin(view->text, pos), pos, INT_MAX, &vcol, &width);
+	width = MIN(width, view->width);
+
+	int leftcol = view->leftcol;
+	if (vcol < leftcol)
+		leftcol = vcol;
+	else if (vcol + width > leftcol + view->width)
+		leftcol = vcol + width - view->width;
+
+	bool result = leftcol != view->leftcol;
+	view->leftcol = leftcol;
 	return result;
 }
 
@@ -253,6 +342,31 @@ static void view_wrap_line(View *view) {
 VIS_INTERNAL bool
 view_add_cell(View *view, VisCell cell)
 {
+	if (!view->wrap) {
+		int vcol = view->vcol;
+		view->vcol += cell.width;
+		if (vcol < view->leftcol) {
+			view->line->skipped_bytes   += cell.file_byte_count;
+			view->line->file_byte_count += cell.file_byte_count;
+			/* a wide character only partially hidden: blank its visible part */
+			s32 line_index = vis_view_line_index(view, view->line);
+			for (int c = view->leftcol; c < view->vcol && view->col < view->width; c++) {
+				VisCell blank = view_blank_cell(view);
+				blank.style   = cell.style;
+				s32 index     = line_index * view->width + view->col++;
+				memory_copy(view->cell_data + index, &blank, sizeof(VisCellData));
+				view->cell_styles[index] = blank.style;
+				view->line->width++;
+			}
+			return true;
+		}
+		if (view->line_truncated || view->col + cell.width > view->width) {
+			view->line_truncated         = true;
+			view->line->file_byte_count += cell.file_byte_count;
+			return true;
+		}
+	}
+
 	/* if the terminal is resized to a single (ASCII) char an out
 	 * of bounds write could be performed for a wide char. this can
 	 * be caught by iterating through the lines with view_wrap_line()
@@ -290,7 +404,8 @@ view_expand_tab(View *view, VisCell *cell)
 	cell->width = 1;
 
 	bool result = true;
-	int displayed_width = view->tabwidth - (view->col % view->tabwidth);
+	int col = view->wrap ? view->col : view->vcol;
+	int displayed_width = view->tabwidth - (col % view->tabwidth);
 	for (int w = 0; result && w < displayed_width; ++w) {
 		str8 symbol = (w == 0) ? view->symbols[SYNTAX_SYMBOL_TAB]
 		                       : view->symbols[SYNTAX_SYMBOL_TAB_FILL];
@@ -316,10 +431,18 @@ view_expand_newline(View *view, VisCell *cell)
 	cell->data_length = MIN(sizeof(cell->data), symbol.length);
 	cell->width       = 1;
 
+	/* nowrap: never hide the newline on the left, a line shorter than
+	 * leftcol shows it in the first column. this keeps every line's
+	 * newline addressable by view_coord_get() and cursor_set() */
+	if (!view->wrap && view->vcol < view->leftcol)
+		view->vcol = view->leftcol;
+
 	u32 line_number = view->line->line_number;
 	bool result = view_add_cell(view, *cell);
 	if (result) {
 		view->wrapcol = 0;
+		view->line_truncated = false;
+		view->vcol = 0;
 		view_wrap_line(view);
 		if (view->line)
 			view->line->line_number = line_number + 1;
@@ -390,6 +513,12 @@ static void cursor_to(Selection *s, size_t pos) {
 		s->lastcol = 0;
 	s->pos = pos;
 	if (!view_coord_get(s->view, pos, &s->line, &s->row, &s->col)) {
+		View *view = s->view;
+		if (!view->wrap && view->selection == s && pos >= view->start && pos <= view->end) {
+			/* nowrap: cursor is only hidden horizontally, view_draw() scrolls to it */
+			view_draw(view);
+			return;
+		}
 		if (s->view->selection == s) {
 			s->line = s->view->lines;
 			s->row = 0;
@@ -424,10 +553,24 @@ view_coord_get(View *view, size_t pos, Line **retline, s32 *retrow, s32 *retcol)
 
 	if (row != view->height) {
 		int max_col = MIN(view->width, view->lines[row].width);
+		if (!view->wrap) {
+			/* nowrap: skip the part of the line left of leftcol */
+			cur += view->lines[row].skipped_bytes;
+			/* and the visible rest of a character starting there */
+			while (col < max_col && view->cell_data[row * view->width + col].file_byte_count == 0)
+				col++;
+		}
 		while (cur < pos && col < max_col) {
 			cur += view->cell_data[row * view->width + col].file_byte_count;
 			/* skip over columns occupied by the same character */
 			while (++col < max_col && view->cell_data[row * view->width + col].file_byte_count == 0);
+		}
+		if (!view->wrap && (cur != pos || col >= view->width)) {
+			/* nowrap: pos is hidden left of leftcol or right of the window */
+			if (retline) *retline = NULL;
+			if (retrow)  *retrow  = -1;
+			if (retcol)  *retcol  = -1;
+			return false;
 		}
 	} else {
 		row = view->height - 1;
@@ -472,6 +615,20 @@ view_draw(View *view)
 				if (prev_cell.file_byte_count && !view_addch(view, &prev_cell))
 					break;
 				pos += prev_cell.file_byte_count;
+
+				if (view->line_truncated) {
+					/* nowrap: rest of the line is hidden, skip to its newline */
+					size_t eol = text_line_end(view->text, pos);
+					if (eol > pos) {
+						view->line->file_byte_count += eol - pos;
+						pos           = eol;
+						prev_cell     = (VisCell){0};
+						string.length = text_bytes_get(view->text, pos, size, text);
+						string.data   = (u8 *)text;
+						continue;
+					}
+				}
+
 				prev_cell = cell;
 			}
 		}
@@ -486,7 +643,7 @@ view_draw(View *view)
 		bool eof = view->end == text_size(view->text);
 		if (view->line->file_byte_count == 0 && eof && (view->line != view->lines)) {
 			view->lastline = view->line - 1;
-		} else if (eof && view->line->file_byte_count == view->width) {
+		} else if (view->wrap && eof && view->line->file_byte_count == view->width) {
 			// TODO(rnp): HACK: this doesn't belong here. we shouldn't allow
 			// the selection to sit off the edge of the terminal but stopping
 			// that requires major changes elsewhere
@@ -508,6 +665,13 @@ view_draw(View *view)
 			memory_copy(view->cell_data + index, &blank, sizeof(VisCellData));
 			view->cell_styles[index] = blank.style;
 		}
+	}
+
+	/* nowrap: scroll horizontally if the primary cursor is hidden. the new
+	 * leftcol only depends on the cursor position, so this recurses once */
+	if (view_leftcol_update(view)) {
+		view_draw(view);
+		return;
 	}
 
 	/* resync position of cursors within visible area */
@@ -608,6 +772,7 @@ bool view_init(Win *win, Text *text) {
 	view->wrapcolumn = 0;
 	view->large_file_size_kib = UI_LARGE_FILE_SIZE;
 	view->large_line_size = UI_LARGE_LINE_SIZE;
+	view->wrap = true;
 	win_options_set(win, 0);
 
 	if (!view->breakat ||
@@ -633,6 +798,12 @@ static size_t cursor_set(Selection *sel, Line *line, int col)
 		pos += view->lines[y].file_byte_count;
 		row++;
 	}
+
+	if (col >= view->width)
+		col = view->width - 1;
+	/* nowrap: skip the part of the line left of leftcol */
+	if (!view->wrap)
+		pos += view->lines[line_index].skipped_bytes;
 
 	/* for characters which use more than 1 column, make sure we are on the left most */
 	while (col > 0 && view->cell_data[line_index * view->width + col].file_byte_count == 0)
@@ -689,7 +860,8 @@ static bool view_viewport_up(View *view, int n)
 	do {
 		if (c == '\n' && --n == 0)
 			break;
-		if (++off > max)
+		/* nowrap: view->start must be a line start, do not stop mid-line */
+		if (++off > max && view->wrap)
 			break;
 	} while (text_iterator_byte_prev(&it, &c));
 	view->start -= MIN(view->start, off);
@@ -816,17 +988,28 @@ size_t view_scroll_down(View *view, int lines) {
 	return sel->pos;
 }
 
+/* nowrap: lastcol is a virtual column, move to the character covering it */
+static size_t view_line_vcol_pos(Selection *sel, size_t pos, int *lastcol)
+{
+	View *view = sel->view;
+	if (!*lastcol)
+		view_line_walk(view, text_line_begin(view->text, sel->pos), sel->pos, INT_MAX, lastcol, 0);
+	return view_line_walk(view, text_line_begin(view->text, pos), SIZE_MAX, *lastcol, 0, 0);
+}
+
 size_t view_line_up(Selection *sel) {
 	View *view = sel->view;
 	int lastcol = sel->lastcol;
-	if (!lastcol)
+	if (!lastcol && view->wrap)
 		lastcol = sel->col;
 	size_t pos = text_line_up(sel->view->text, sel->pos);
+	if (!view->wrap)
+		pos = view_line_vcol_pos(sel, pos, &lastcol);
 	bool offscreen = view->selection == sel && pos < view->start;
 	view_cursors_to(sel, pos);
 	if (offscreen)
 		view_redraw_top(view);
-	if (sel->line)
+	if (view->wrap && sel->line)
 		cursor_set(sel, sel->line, lastcol);
 	sel->lastcol = lastcol;
 	return sel->pos;
@@ -835,21 +1018,24 @@ size_t view_line_up(Selection *sel) {
 size_t view_line_down(Selection *sel) {
 	View *view = sel->view;
 	int lastcol = sel->lastcol;
-	if (!lastcol)
+	if (!lastcol && view->wrap)
 		lastcol = sel->col;
 	size_t pos = text_line_down(sel->view->text, sel->pos);
+	if (!view->wrap)
+		pos = view_line_vcol_pos(sel, pos, &lastcol);
 	bool offscreen = view->selection == sel && pos > view->end;
 	view_cursors_to(sel, pos);
 	if (offscreen)
 		view_redraw_bottom(view);
-	if (sel->line)
+	if (view->wrap && sel->line)
 		cursor_set(sel, sel->line, lastcol);
 	sel->lastcol = lastcol;
 	return sel->pos;
 }
 
 size_t view_screenline_up(Selection *sel) {
-	if (!sel->line)
+	/* nowrap: screen lines are file lines */
+	if (!sel->line || !sel->view->wrap)
 		return view_line_up(sel);
 	int lastcol = sel->lastcol;
 	if (!lastcol)
@@ -863,7 +1049,8 @@ size_t view_screenline_up(Selection *sel) {
 }
 
 size_t view_screenline_down(Selection *sel) {
-	if (!sel->line)
+	/* nowrap: screen lines are file lines */
+	if (!sel->line || !sel->view->wrap)
 		return view_line_down(sel);
 	int lastcol = sel->lastcol;
 	if (!lastcol)
@@ -1365,6 +1552,11 @@ vis_win_style(Win *win, u64 start, u64 end, u16 style_id)
 	if (line_index == view->height)
 		return;
 
+	/* nowrap: start of the current file line, used to skip its hidden parts */
+	size_t line_start = pos;
+	if (!view->wrap)
+		pos += view->lines[line_index].skipped_bytes;
+
 	int col = 0, view_width = view->width;
 	/* skip columns before range to be styled */
 	while (pos < start && col < view_width)
@@ -1383,6 +1575,12 @@ vis_win_style(Win *win, u64 start, u64 end, u16 style_id)
 			*style = vis_cell_style_merge(*style, win->vis->ui.styles[style_id]);
 		}
 
+		if (!view->wrap) {
+			/* nowrap: continue after the hidden rest of the line */
+			line_start += view->lines[line_index].file_byte_count;
+			pos         = line_start;
+		}
+
 		// NOTE(rnp): if the range extends to another line continue styling the full view width
 		if (pos < end) while (col < view_width)
 		{
@@ -1392,5 +1590,7 @@ vis_win_style(Win *win, u64 start, u64 end, u16 style_id)
 
 		line_index++;
 		col = 0;
+		if (!view->wrap && line_index < view->height)
+			pos += view->lines[line_index].skipped_bytes;
 	} while (pos < end && line_index < view->height);
 }

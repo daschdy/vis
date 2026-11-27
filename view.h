@@ -28,6 +28,7 @@ typedef struct {
 	u32 file_byte_count; /* line length in terms of bytes */
 	u32 line_number;     /* line number from start of file */
 	u32 width;           /* zero based position of last used column cell */
+	u32 skipped_bytes;   /* nowrap: bytes left of leftcol which are not displayed */
 } Line; /* a line on the screen, *not* in the file */
 
 struct View;
@@ -77,6 +78,10 @@ typedef struct View {
 	char *breakat;  /* characters which might cause a word wrap */
 	int wrapcolumn; /* wrap lines at minimum of window width and wrapcolumn (if != 0) */
 	int wrapcol;    /* used while drawing view content, column where word wrap might happen */
+	bool wrap;      /* soft-wrap lines longer than the window width (default true) */
+	int leftcol;    /* nowrap: first displayed virtual column */
+	int vcol;       /* used while drawing view content, nowrap: virtual column incl. hidden part */
+	bool line_truncated; /* used while drawing view content, nowrap: rest of line is hidden */
 	bool prevch_breakat; /* used while drawing view content, previous char is part of breakat */
 	int large_file_size_kib; /* threshold for large files in KiB */
 	int large_line_size;     /* threshold for long lines */

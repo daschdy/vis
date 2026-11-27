@@ -165,6 +165,19 @@ static void window_draw_colorcolumn(Win *win) {
 	if (cc <= 0)
 		return;
 	s32  width       = win->view.width;
+
+	if (!win->view.wrap) {
+		/* nowrap: every screen line is a file line shifted by leftcol */
+		s32 x = cc - 1 - win->view.leftcol;
+		if (x < 0 || x >= width)
+			return;
+		for (s32 l = 0; l < win->view.height && win->view.lines[l].line_number; l++) {
+			VisCellStyle *style = win->view.cell_styles + l * width + x;
+			*style = vis_cell_style_merge(*style, win->vis->ui.styles[UI_STYLE_COLOR_COLUMN]);
+		}
+		return;
+	}
+
 	u32  line_number = 0;
 	s32  line_cols   = 0; /* Track the number of columns we've passed on each line */
 	bool line_cc_set = false; /* Has the colorcolumn attribute been set for this line yet */
@@ -220,6 +233,30 @@ static void window_draw_selection(Win *win, Selection *cur) {
 	Filerange sel = view_selections_get(cur);
 	if (!text_range_valid(sel))
 		return;
+
+	if (!view->wrap) {
+		/* nowrap: either end of the selection might be hidden horizontally,
+		 * style every visible cell whose character lies within the selection */
+		size_t line_start = view->start;
+		s32 last_line_index = vis_view_line_index(view, view->lastline);
+		for (s32 l = 0; l <= last_line_index && line_start < sel.end; l++) {
+			size_t pos = line_start + view->lines[l].skipped_bytes;
+			size_t cell_pos = pos;
+			for (s32 col = 0; col < (s32)view->lines[l].width; col++) {
+				u32 count = view->cell_data[l * view->width + col].file_byte_count;
+				if (count) {
+					cell_pos = pos;
+					pos     += count;
+				}
+				if (cell_pos >= sel.start && cell_pos < sel.end) {
+					VisCellStyle *style = view->cell_styles + l * view->width + col;
+					*style = vis_cell_style_merge(*style, win->vis->ui.styles[UI_STYLE_SELECTION]);
+				}
+			}
+			line_start += view->lines[l].file_byte_count;
+		}
+		return;
+	}
 
 	s32 start_line, start_col;
 	s32 end_line, end_col;

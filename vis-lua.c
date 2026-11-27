@@ -2262,6 +2262,7 @@ static const struct luaL_Reg window_funcs[] = {
  * @tfield[opt=false] boolean showtabs
  * @tfield[opt=true] boolean statusbar
  * @tfield[opt=8] int tabwidth {tw}
+ * @tfield[opt=true] boolean wrap
  * @tfield[opt=0] int wrapcolumn {wc}
  * @see vis.options
  */

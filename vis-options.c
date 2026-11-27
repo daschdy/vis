@@ -34,6 +34,7 @@ enum {
 	OPTION_WRAP_COLUMN,
 	OPTION_LARGE_FILE_SIZE,
 	OPTION_LARGE_LINE_SIZE,
+	OPTION_WRAP,
 };
 
 static const VisOption vis_options_table[] = {
@@ -159,6 +160,11 @@ static const VisOption vis_options_table[] = {
 		VIS_OPTION_TYPE_NUMBER|VIS_OPTION_NEED_WINDOW,
 		VIS_HELP("Size threshold for long lines")
 	},
+	[OPTION_WRAP] = {
+		{ "wrap" },
+		VIS_OPTION_TYPE_BOOL|VIS_OPTION_NEED_WINDOW,
+		VIS_HELP("Soft-wrap lines longer than the window width")
+	},
 };
 
 VIS_INTERNAL void
@@ -256,6 +262,14 @@ vis_option_set(Vis *vis, Win *win, VisOption *option, VisValue value, bool toggl
 	case OPTION_WRAP_COLUMN:{      win->view.wrapcolumn = MAX(0, value.u.integer);                      }break;
 	case OPTION_LARGE_FILE_SIZE:{  win->view.large_file_size_kib = MAX(0, value.u.integer);             }break;
 	case OPTION_LARGE_LINE_SIZE:{  win->view.large_line_size = MAX(0, value.u.integer);                 }break;
+	case OPTION_WRAP:{
+		win->view.wrap = toggle ? !win->view.wrap : value.u.boolean;
+		if (!win->view.wrap) {
+			/* without soft wrapping the view has to start at a line start */
+			win->view.start   = text_line_begin(win->view.text, win->view.start);
+			win->view.leftcol = 0;
+		}
+	}break;
 
 	case OPTION_CURSOR_LINE:
 	case OPTION_SHOW_EOF:
@@ -399,6 +413,7 @@ vis_option_get(Vis *vis, Win *win, VisOption *option)
 		case OPTION_WRAP_COLUMN:{      result.u.integer = win->view.wrapcolumn;          }break;
 		case OPTION_LARGE_FILE_SIZE:{  result.u.integer = win->view.large_file_size_kib; }break;
 		case OPTION_LARGE_LINE_SIZE:{  result.u.integer = win->view.large_line_size;     }break;
+		case OPTION_WRAP:{             result.u.boolean = win->view.wrap;                }break;
 
 		case OPTION_CURSOR_LINE:
 		case OPTION_NUMBER:
